@@ -1,5 +1,7 @@
 # Smart Parking Demo System
 
+**Live Demo:** https://smart-parking-demo.onrender.com *(Hosted on Render Free Tier — first load may take ~30–50 seconds if the instance is waking up from sleep.)*
+
 An independent, runnable **Smart Parking Operations Demo** built by **Goventhan Gunaratnam** to demonstrate production-grade solutions for real-world parking management challenges: **ANPR entry/exit**, **deterministic fee calculation**, **idempotent payments**, **duplicate-entry prevention**, **manual review for low-confidence reads**, and **offline-first edge-to-cloud sync**.
 
 > **Disclaimer:** This is an independent portfolio demonstration with simulated cameras, barriers, and payment gateways. It is not affiliated with any company and uses no third-party branding.
