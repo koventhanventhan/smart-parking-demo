@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Smart Parking Demo System — Goventhan Gunaratnam</title>
+<style>
+body{font-family:system-ui,Arial,sans-serif;margin:0;background:#0f172a;color:#e2e8f0}
+.wrap{max-width:1080px;margin:0 auto;padding:24px}
+h1{margin:0 0 4px}.sub{color:#94a3b8;margin-bottom:18px;line-height:1.5}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}
+.card{background:#1e293b;border:1px solid #334155;border-radius:12px;padding:16px}
+.stat b{font-size:26px;display:block}.stat span{color:#94a3b8;font-size:13px}
+.flash{background:#14532d;border:1px solid #22c55e;padding:12px 16px;border-radius:10px;margin-bottom:16px}
+.flash.warn{background:#7c2d12;border-color:#f97316}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,select,button{padding:10px 12px;border-radius:8px;border:1px solid #475569;background:#0f172a;color:#e2e8f0;font-size:14px}
+button{background:#2563eb;border-color:#2563eb;color:#fff;font-weight:600;cursor:pointer}
+button:hover{filter:brightness(1.08)}
+button.ghost{background:#1e293b}
+.trip{margin-bottom:12px}.plate{font-size:20px;font-weight:800;letter-spacing:1px}
+.badge{border:1px solid #475569;border-radius:999px;padding:3px 10px;font-size:12px;text-transform:uppercase;font-weight:600}
+.badge.active{border-color:#38bdf8;color:#7dd3fc}
+.badge.review{border-color:#f59e0b;color:#fcd34d}
+.badge.paid{border-color:#22c55e;color:#86efac}
+.badge.exited{border-color:#64748b;color:#94a3b8}
+.meta{color:#94a3b8;margin:6px 0 10px;font-size:14px}
+.log{font-size:14px}.log div{padding:6px 0;border-bottom:1px solid #334155}
+.log div:last-child{border-bottom:none}
+.pill-online{color:#4ade80;font-weight:700}
+.pill-offline{color:#fb923c;font-weight:700}
+@media(max-width:700px){.stats{grid-template-columns:repeat(2,1fr)}}
+</style>
+</head>
+<body>
+<div class="wrap" id="app"></div>
+
+<script>
+(() => {
+  const STORAGE_KEY = 'smart_parking_demo_state_v1';
+
+  // Exact mirror of src/FeeCalculator.php
+  function calculateFee(durationMinutes, hourlyRate, graceMinutes = 15, dailyCap = 50.0) {
+    if (durationMinutes <= graceMinutes) return 0.0;
+    const billable = durationMinutes - graceMinutes;
+    const hours = Math.ceil(billable / 60);
+    return Math.min(hours * hourlyRate, dailyCap);
+  }
+
+  // Deterministic 8-char hex reference from idempotency key
+  function hashRef(key) {
+    let h1 = 0xdeadbeef ^ key.length;
+    let h2 = 0x41c6ce57 ^ key.length;
+    for (let i = 0; i < key.length; i++) {
+      const ch = key.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    return 'PAY-' + (h1 >>> 0).toString(16).toUpperCase().padStart(8, '0').slice(0, 8);
+  }
+
+  function escapeHtml(value) {
+    return String(value)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function formatAed(amount) {
+    return Number(amount).toFixed(2);
+  }
+
+  function createSeedState() {
+    const locations = [
+      { id: 1, name: 'JLT', capacity: 220, hourly_rate: 10, grace_minutes: 15, daily_cap: 50 },
+      { id: 2, name: 'Al Qasba', capacity: 350, hourly_rate: 5, grace_minutes: 15, daily_cap: 50 },
+      { id: 3, name: 'The Beach JBR', capacity: 480, hourly_rate: 20, grace_minutes: 15, daily_cap: 50 },
+      { id: 4, name: 'Global Village', capacity: 900, hourly_rate: 10, grace_minutes: 15, daily_cap: 50 },
+    ];
+    const trips = [
+      { id: 1, plate: 'DXB A 12345', location_id: 1, duration_minutes: 75, status: 'active', anpr_confidence: 98.4, fee: 0 },
+      { id: 2, plate: 'SHJ B 67890', location_id: 2, duration_minutes: 20, status: 'active', anpr_confidence: 97.1, fee: 0 },
+      { id: 3, plate: 'DXB C 54321', location_id: 3, duration_minutes: 140, status: 'active', anpr_confidence: 99.2, fee: 0 },
+    ];
+    return {
+      nextTripId: 4,
+      locations,
+      trips,
+      payments: {},
+      events: ['Demo seeded. ANPR cameras connected.'],
+      syncQueue: [],
+      offline: false,
+    };
+  }
+
+  function loadState() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    const seeded = createSeedState();
+    saveState(seeded);
+    return seeded;
+  }
+
+  function saveState(state) {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch (_) {}
+  }
+
+  let state = loadState();
+  let flash = '';
+  let flashWarn = false;
+
+  function logEvent(message, queueIfOffline = true) {
+    state.events.unshift(message);
+    if (state.events.length > 50) state.events.length = 50;
+    if (queueIfOffline && state.offline) {
+      state.syncQueue.push({ event_type: 'event', payload: { message } });
+    }
+  }
+
+  function getLocation(id) {
+    return state.locations.find((l) => l.id === Number(id)) || state.locations[0];
+  }
+
+  function getTrip(id) {
+    return state.trips.find((t) => t.id === Number(id)) || null;
+  }
+
+  function setFlash(msg, warn = false) {
+    flash = msg;
+    flashWarn = warn;
+  }
+
+  function handleEntry(plateRaw, locationId, confidenceRaw) {
+    const plate = String(plateRaw || '').trim().toUpperCase();
+    const confidence = Number(confidenceRaw);
+    if (!plate) {
+      setFlash('Entry blocked: plate is empty.', true);
+      return;
+    }
+    const existing = state.trips.find((t) => t.plate === plate && t.status !== 'exited');
+    if (existing) {
+      const msg = `Duplicate trip blocked for ${plate}.`;
+      logEvent(msg);
+      setFlash(msg, true);
+      return;
+    }
+    const status = confidence < 80 ? 'review' : 'active';
+    state.trips.unshift({
+      id: state.nextTripId++,
+      plate,
+      location_id: Number(locationId),
+      duration_minutes: 0,
+      status,
+      anpr_confidence: isNaN(confidence) ? 99 : confidence,
+      fee: 0,
+    });
+    const msg = status === 'review'
+      ? `Low ANPR confidence (${confidence}%) for ${plate}: sent to manual review.`
+      : `ANPR entry created for ${plate}. Barrier opened.`;
+    logEvent(msg);
+    setFlash(msg, status === 'review');
+  }
+
+  function handleAction(action, payload = {}) {
+    const trip = payload.tripId ? getTrip(payload.tripId) : null;
+    const loc = trip ? getLocation(trip.location_id) : null;
+    const due = trip && loc
+      ? calculateFee(trip.duration_minutes, loc.hourly_rate, loc.grace_minutes, loc.daily_cap)
+      : 0.0;
+
+    switch (action) {
+      case 'entry':
+        handleEntry(payload.plate, payload.locationId, payload.confidence);
+        break;
+      case 'advance':
+        if (trip) {
+          trip.duration_minutes += 30;
+          const msg = `${trip.plate}: time advanced by 30 minutes.`;
+          logEvent(msg);
+          setFlash(msg);
+        }
+        break;
+      case 'pay':
+        if (trip) {
+          if (trip.status === 'paid') {
+            const msg = `Duplicate payment blocked for ${trip.plate}.`;
+            logEvent(msg);
+            setFlash(msg, true);
+          } else if (payload.method === 'card_decline') {
+            const msg = `Card declined for ${trip.plate}. Trip stays unpaid; retry available.`;
+            logEvent(msg);
+            setFlash(msg, true);
+          } else {
+            const key = `pay-trip-${trip.id}`;
+            if (!state.payments[key]) {
+              state.payments[key] = {
+                trip_id: trip.id,
+                amount: due,
+                method: payload.method || 'card',
+                reference: hashRef(key),
+                idempotency_key: key,
+              };
+            }
+            const ref = state.payments[key].reference;
+            trip.status = 'paid';
+            trip.fee = due;
+            const msg = `Payment confirmed for ${trip.plate}: AED ${formatAed(due)} (${ref}).`;
+            logEvent(msg);
+            setFlash(msg);
+          }
+        }
+        break;
+      case 'exit':
+        if (trip) {
+          if (trip.status === 'review') {
+            const msg = `Exit blocked for ${trip.plate}: plate is in manual review.`;
+            logEvent(msg);
+            setFlash(msg, true);
+          } else if (trip.status !== 'paid' && due > 0) {
+            const msg = `Exit blocked for ${trip.plate}: payment pending AED ${formatAed(due)}.`;
+            logEvent(msg);
+            setFlash(msg, true);
+          } else {
+            trip.fee = trip.status === 'paid' ? trip.fee : 0;
+            trip.status = 'exited';
+            const msg = `Exit barrier opened for ${trip.plate}. Trip closed.`;
+            logEvent(msg);
+            setFlash(msg);
+          }
+        }
+        break;
+      case 'approve_review':
+        if (trip) {
+          const corrected = String(payload.correctedPlate || trip.plate).trim().toUpperCase();
+          trip.plate = corrected || trip.plate;
+          trip.status = 'active';
+          const msg = `Manual review approved. Plate confirmed as ${trip.plate}.`;
+          logEvent(msg);
+          setFlash(msg);
+        }
+        break;
+      case 'toggle_offline': {
+        state.offline = !state.offline;
+        const msg = state.offline
+          ? 'Connection lost. Local system keeps working; events will queue.'
+          : 'Connection restored.';
+        logEvent(msg, false);
+        setFlash(msg, state.offline);
+        break;
+      }
+      case 'sync':
+        if (state.offline) {
+          const msg = 'Sync failed: still offline.';
+          logEvent(msg, false);
+          setFlash(msg, true);
+        } else {
+          const n = state.syncQueue.length;
+          state.syncQueue = [];
+          const msg = `Synced ${n} queued events in order. No duplicates created.`;
+          logEvent(msg, false);
+          setFlash(msg);
+        }
+        break;
+      case 'reset':
+        state = createSeedState();
+        setFlash('Demo data reset.');
+        break;
+    }
+
+    saveState(state);
+    render();
+  }
+
+  function render() {
+    const active = state.trips.filter((t) => t.status !== 'exited');
+    const unpaidCount = active.filter((t) => t.status === 'active').length;
+    const revenue = state.trips
+      .filter((t) => t.status === 'paid' || t.status === 'exited')
+      .reduce((sum, t) => sum + Number(t.fee || 0), 0);
+    const eventsToShow = state.events.slice(0, 12);
+
+    const app = document.getElementById('app');
+    app.innerHTML = `
+      <h1>Smart Parking Demo System</h1>
+      <div class="sub">
+        Independent demo by Goventhan Gunaratnam · ANPR entry/exit · fee engine · payment validation · offline sync ·
+        Status: <span class="${state.offline ? 'pill-offline' : 'pill-online'}">${state.offline ? 'OFFLINE' : 'ONLINE'}</span>
+      </div>
+
+      ${flash ? `<div class="flash ${flashWarn ? 'warn' : ''}">${escapeHtml(flash)}</div>` : ''}
+
+      <div class="stats">
+        <div class="card stat"><b>${active.length}</b><span>Active vehicles</span></div>
+        <div class="card stat"><b>AED ${formatAed(revenue)}</b><span>Collected</span></div>
+        <div class="card stat"><b>${unpaidCount}</b><span>Unpaid trips</span></div>
+        <div class="card stat"><b>${state.syncQueue.length}</b><span>Sync queue</span></div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <h3 style="margin-top:0">ANPR Entry</h3>
+        <form id="entry-form" class="row">
+          <input name="plate" placeholder="Plate e.g. DXB D 11111" required>
+          <select name="location_id">
+            ${state.locations.map((l) => `<option value="${l.id}">${escapeHtml(l.name)} (AED ${l.hourly_rate}/hr)</option>`).join('')}
+          </select>
+          <input name="confidence" type="number" step="0.1" min="0" max="100" value="98.5" title="ANPR confidence %">
+          <button type="submit">Simulate ANPR Entry</button>
+        </form>
+        <div class="row" style="margin-top:10px">
+          <button type="button" class="ghost" data-global-action="toggle_offline">${state.offline ? 'Go Online' : 'Simulate Offline'}</button>
+          <button type="button" class="ghost" data-global-action="sync">Sync Queue</button>
+          <button type="button" class="ghost" data-global-action="reset">Reset Demo</button>
+        </div>
+      </div>
+
+      ${state.trips.map((t) => {
+        const loc = getLocation(t.location_id);
+        const due = calculateFee(t.duration_minutes, loc.hourly_rate, loc.grace_minutes, loc.daily_cap);
+        const shownFee = (t.status === 'active' || t.status === 'review') ? due : Number(t.fee || 0);
+        return `
+          <div class="card trip" data-trip-id="${t.id}">
+            <div class="row" style="justify-content:space-between">
+              <span class="plate">${escapeHtml(t.plate)}</span>
+              <span class="badge ${escapeHtml(t.status)}">${escapeHtml(t.status)}</span>
+            </div>
+            <div class="meta">
+              ${escapeHtml(loc.name)} · ${t.duration_minutes} minutes · ANPR ${t.anpr_confidence}% ·
+              Fee due: AED ${formatAed(shownFee)}
+              (${loc.grace_minutes} min grace, then AED ${loc.hourly_rate}/hour, cap AED ${loc.daily_cap})
+            </div>
+            ${t.status === 'review' ? `
+              <form class="row review-form" data-trip-id="${t.id}">
+                <input name="corrected_plate" value="${escapeHtml(t.plate)}">
+                <button type="submit">Approve / Correct Plate</button>
+              </form>
+            ` : t.status !== 'exited' ? `
+              <div class="row">
+                <button type="button" class="ghost" data-trip-action="advance" data-trip-id="${t.id}">+30 minutes</button>
+                <select class="pay-method" data-trip-id="${t.id}">
+                  <option value="card">Card</option>
+                  <option value="wallet">Wallet</option>
+                  <option value="cash">Cash</option>
+                  <option value="card_decline">Card (decline test)</option>
+                </select>
+                <button type="button" data-trip-action="pay" data-trip-id="${t.id}">Pay</button>
+                <button type="button" class="ghost" data-trip-action="exit" data-trip-id="${t.id}">Exit Barrier</button>
+              </div>
+            ` : ''}
+          </div>
+        `;
+      }).join('')}
+
+      <div class="card log">
+        <h3 style="margin-top:0">Event / Audit Log</h3>
+        ${eventsToShow.map((msg) => `<div>${escapeHtml(msg)}</div>`).join('')}
+      </div>
+    `;
+
+    document.getElementById('entry-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      handleAction('entry', {
+        plate: fd.get('plate'),
+        locationId: fd.get('location_id'),
+        confidence: fd.get('confidence'),
+      });
+    });
+
+    app.querySelectorAll('[data-global-action]').forEach((btn) => {
+      btn.addEventListener('click', () => handleAction(btn.dataset.globalAction));
+    });
+
+    app.querySelectorAll('[data-trip-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tripId = Number(btn.dataset.tripId);
+        const methodEl = app.querySelector(`.pay-method[data-trip-id="${tripId}"]`);
+        handleAction(btn.dataset.tripAction, {
+          tripId,
+          method: methodEl ? methodEl.value : 'card',
+        });
+      });
+    });
+
+    app.querySelectorAll('.review-form').forEach((form) => {
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        handleAction('approve_review', {
+          tripId: Number(form.dataset.tripId),
+          correctedPlate: fd.get('corrected_plate'),
+        });
+      });
+    });
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,6 @@
+database/demo.sqlite
+dotnet/**/bin/
+dotnet/**/obj/
+dotnet/**/offline-queue.json
+.DS_Store
+Thumbs.db
